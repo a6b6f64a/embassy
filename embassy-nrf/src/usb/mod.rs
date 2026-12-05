@@ -65,6 +65,9 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         if regs.events_usbevent().read() != 0 {
             regs.events_usbevent().write_value(0);
             BUS_WAKER.wake();
+            if regs.eventcause().read().suspend() {
+                EP0_WAKER.wake();
+            }
         }
 
         if regs.events_epdata().read() != 0 {
@@ -678,11 +681,8 @@ impl<'d> driver::ControlPipe for ControlPipe<'d> {
 
     async fn data_in(&mut self, buf: &[u8], _first: bool, last: bool) -> Result<(), EndpointError> {
         let regs = self.regs;
+        regs.shorts().write(|w| w.set_ep0datadone_ep0status(false));
         regs.events_ep0datadone().write_value(0);
-
-        regs.shorts().write(|w| w.set_ep0datadone_ep0status(last));
-
-        // This starts a TX on EP0. events_ep0datadone notifies when done.
         unsafe { write_dma(self.regs, 0, buf) }
 
         regs.intenset().write(|w| {
@@ -692,17 +692,42 @@ impl<'d> driver::ControlPipe for ControlPipe<'d> {
         });
 
         poll_fn(|cx| {
-            cx.waker().wake_by_ref();
             EP0_WAKER.register(cx.waker());
             let regs = self.regs;
-            if regs.events_ep0datadone().read() != 0 {
+            if regs.events_usbreset().read() != 0 || regs.events_ep0setup().read() != 0 {
+                Poll::Ready(Err(EndpointError::Disabled))
+            } else if regs.events_ep0datadone().read() != 0 {
                 Poll::Ready(Ok(()))
-            } else if regs.events_usbreset().read() != 0 {
-                trace!("aborted control data_in: usb reset");
-                Poll::Ready(Err(EndpointError::Disabled))
-            } else if regs.events_ep0setup().read() != 0 {
-                trace!("aborted control data_in: received another SETUP");
-                Poll::Ready(Err(EndpointError::Disabled))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await?;
+
+        if last {
+            regs.events_ep0datadone().write_value(0);
+            regs.tasks_ep0status().write_value(1);
+        }
+        Ok(())
+    }
+
+    async fn wait_control_status(&mut self) -> Result<(), driver::ControlStatusError> {
+        let regs = self.regs;
+        regs.intenset().write(|w| {
+            w.set_usbreset(true);
+            w.set_ep0setup(true);
+            w.set_ep0datadone(true);
+        });
+        poll_fn(|cx| {
+            EP0_WAKER.register(cx.waker());
+            let regs = self.regs;
+            if regs.events_usbreset().read() != 0
+                || regs.events_ep0setup().read() != 0
+                || regs.eventcause().read().suspend()
+            {
+                Poll::Ready(Err(driver::ControlStatusError::Aborted))
+            } else if regs.events_ep0datadone().read() != 0 {
+                Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
             }
@@ -712,6 +737,7 @@ impl<'d> driver::ControlPipe for ControlPipe<'d> {
 
     async fn accept(&mut self) {
         let regs = self.regs;
+        regs.events_ep0datadone().write_value(0);
         regs.tasks_ep0status().write_value(1);
     }
 

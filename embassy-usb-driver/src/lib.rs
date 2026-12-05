@@ -335,31 +335,34 @@ pub trait ControlPipe {
     async fn setup(&mut self) -> [u8; 8];
 
     /// Read a DATA OUT packet into `buf` in response to a control write request.
-    ///
-    /// Must be called after `setup()` for requests with `direction` of `Out`
-    /// and `length` greater than zero.
     async fn data_out(&mut self, buf: &mut [u8], first: bool, last: bool) -> Result<usize, EndpointError>;
 
     /// Send a DATA IN packet with `data` in response to a control read request.
-    ///
-    /// If `last_packet` is true, the STATUS packet will be ACKed following the transfer of `data`.
     async fn data_in(&mut self, data: &[u8], first: bool, last: bool) -> Result<(), EndpointError>;
 
+    /// Wait for acknowledgement of the current control transfer status stage.
+    async fn wait_control_status(&mut self) -> Result<(), ControlStatusError> {
+        Err(ControlStatusError::Unsupported)
+    }
+
     /// Accept a control request.
-    ///
-    /// Causes the STATUS packet for the current request to be ACKed.
     async fn accept(&mut self);
 
     /// Reject a control request.
-    ///
-    /// Sets a STALL condition on the pipe to indicate an error.
     async fn reject(&mut self);
 
     /// Accept SET_ADDRESS control and change bus address.
-    ///
-    /// For most drivers this function should firstly call `accept()` and then change the bus address.
-    /// However, there are peripherals (Synopsys USB OTG) that have reverse order.
     async fn accept_set_address(&mut self, addr: u8);
+}
+
+/// Result of waiting for a control transfer status stage.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ControlStatusError {
+    /// Driver cannot observe status acknowledgement.
+    Unsupported,
+    /// Host abandoned transfer before status acknowledgement.
+    Aborted,
 }
 
 /// IN Endpoint trait.

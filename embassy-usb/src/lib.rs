@@ -101,7 +101,11 @@ pub trait Handler {
 
     /// Called when the bus has entered or exited the suspend state.
     fn suspended(&mut self, _suspended: bool) {}
+    /// Called after the host acknowledges an accepted control OUT status stage.
+    fn control_out_complete(&mut self, _req: Request) {}
 
+    /// Called after the host acknowledges an accepted control IN status stage.
+    fn control_in_complete(&mut self, _req: Request) {}
     /// Called when remote wakeup feature is enabled or disabled.
     fn remote_wakeup_enabled(&mut self, _enabled: bool) {}
 
@@ -378,14 +382,17 @@ impl<'d, D: Driver<'d>> UsbDevice<'d, D> {
                     .chain(need_zlp.then(|| -> &[u8] { &[] }));
 
                 for (first, last, chunk) in first_last(chunks) {
-                    match self.control.data_in(chunk, first, last).await {
-                        Ok(()) => {}
-                        Err(e) => {
-                            warn!("control accept_in failed: {:?}", e);
-                            return;
-                        }
+                    if let Err(e) = self.control.data_in(chunk, first, last).await {
+                        warn!("control accept_in failed: {:?}", e);
+                        return;
                     }
                 }
+                complete_after_status(self.control.wait_control_status(), || {
+                    for handler in self.inner.handlers.iter_mut() {
+                        handler.control_in_complete(req);
+                    }
+                })
+                .await;
             }
             InResponse::Rejected => self.control.reject().await,
         }
@@ -435,6 +442,12 @@ impl<'d, D: Driver<'d>> UsbDevice<'d, D> {
                 } else {
                     self.control.accept().await;
                 }
+                complete_after_status(self.control.wait_control_status(), || {
+                    for handler in self.inner.handlers.iter_mut() {
+                        handler.control_out_complete(req);
+                    }
+                })
+                .await;
             }
             OutResponse::Rejected => self.control.reject().await,
         }
@@ -784,4 +797,54 @@ fn first_last<T: Iterator>(iter: T) -> impl Iterator<Item = (bool, bool, T::Item
         let is_last = iter.peek().is_none();
         Some((is_first, is_last, val))
     })
+}
+async fn complete_after_status(
+    status: impl core::future::Future<Output = Result<(), crate::driver::ControlStatusError>>,
+    complete: impl FnOnce(),
+) {
+    if status.await == Ok(()) {
+        complete();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::cell::Cell;
+    use core::future::poll_fn;
+    use core::task::{Context, Poll, Waker};
+
+    use crate::driver::ControlStatusError;
+
+    use super::complete_after_status;
+
+    #[test]
+    fn control_completion_waits_for_status_ack_and_ignores_abort() {
+        let callbacks = Cell::new(0);
+        let status_pending = Cell::new(true);
+        let status = poll_fn(|_| {
+            if status_pending.get() {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        });
+        let mut future = core::pin::pin!(complete_after_status(status, || callbacks.set(callbacks.get() + 1)));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(callbacks.get(), 0);
+        status_pending.set(false);
+        assert!(future.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(callbacks.get(), 1);
+
+        let aborted = core::future::ready(Err(ControlStatusError::Aborted));
+        let mut future = core::pin::pin!(complete_after_status(aborted, || callbacks.set(callbacks.get() + 1)));
+        assert!(future.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(callbacks.get(), 1);
+
+        let acknowledged = core::future::ready(Ok(()));
+        let mut future = core::pin::pin!(complete_after_status(acknowledged, || callbacks.set(callbacks.get() + 1)));
+        assert!(future.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(callbacks.get(), 2);
+    }
 }
