@@ -380,6 +380,19 @@ pub trait Bus {
     /// However, there are peripherals (Synopsys USB OTG) that have reverse order.
     async fn control_accept_set_address(&mut self, addr: u8);
 
+    /// Wait for the current control transfer's status packet to complete.
+    ///
+    /// Drivers that cannot observe status completion return [`ControlStatusError::Unsupported`].
+    /// A successful result means the host acknowledged the status packet.
+    ///
+    /// # Errors
+    ///
+    /// This method returns `Unsupported` when the driver cannot observe completion, or `Aborted`
+    /// when a bus event or new SETUP packet interrupts the transfer.
+    async fn wait_control_status(&mut self) -> Result<(), ControlStatusError> {
+        Err(ControlStatusError::Unsupported)
+    }
+
     /// Enable or disable an endpoint.
     ///
     /// All non-control endpoints are initially disabled after [`Driver::start`], and a USB bus
@@ -532,6 +545,16 @@ pub struct EndpointAllocError;
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Unsupported;
+
+/// Result of waiting for a control transfer status stage.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ControlStatusError {
+    /// The driver cannot report completion of the status stage.
+    Unsupported,
+    /// The control transfer was aborted before the status stage completed.
+    Aborted,
+}
 
 /// The endpoint is disabled, or a control transfer was aborted by a bus event or new SETUP packet.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

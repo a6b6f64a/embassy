@@ -173,6 +173,12 @@ pub trait Handler {
         let _ = (req, buf);
         None
     }
+    /// Called after the host acknowledges the status packet for a control IN request.
+    fn control_in_complete(&mut self, _req: Request) {}
+
+    /// Called after the host acknowledges the status packet for a control OUT request.
+    fn control_out_complete(&mut self, _req: Request) {}
+
 
     /// Called when a GET_DESCRIPTOR STRING control request is received.
     fn get_string(&mut self, index: StringIndex, lang_id: u16) -> Option<&str> {
@@ -340,6 +346,18 @@ impl Handler for RoutedHandler<'_> {
             None
         }
     }
+    fn control_in_complete(&mut self, req: Request) {
+        if self.owns_request(&req) {
+            self.inner.control_in_complete(req)
+        }
+    }
+
+    fn control_out_complete(&mut self, req: Request) {
+        if self.owns_request(&req) {
+            self.inner.control_out_complete(req)
+        }
+    }
+
 
     fn get_string(&mut self, index: StringIndex, lang_id: u16) -> Option<&str> {
         self.inner.get_string(index, lang_id)
@@ -596,6 +614,12 @@ impl<'d, D: Driver<'d>> UsbDevice<'d, D> {
 
                 if let Err(e) = self.bus.control_data_in(&data[0..len], needs_zlp).await {
                     warn!("control accept_in failed: {:?}", e);
+                    return;
+                }
+                if self.bus.wait_control_status().await.is_ok() {
+                    for handler in &mut self.inner.handlers {
+                        handler.control_in_complete(req);
+                    }
                 }
             }
             InResponse::Rejected => self.bus.control_reject().await,
@@ -643,6 +667,11 @@ impl<'d, D: Driver<'d>> UsbDevice<'d, D> {
                     self.inner.set_address_pending = false;
                 } else {
                     self.bus.control_accept().await;
+                }
+                if self.bus.wait_control_status().await.is_ok() {
+                    for handler in &mut self.inner.handlers {
+                        handler.control_out_complete(req);
+                    }
                 }
             }
             OutResponse::Rejected => self.bus.control_reject().await,

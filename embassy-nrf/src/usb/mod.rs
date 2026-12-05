@@ -135,9 +135,8 @@ impl InXfer {
             self.offset += chunk_len;
 
             if i == 0 {
-                let is_last = !self.has_more();
                 regs.events_ep0datadone().write_value(0);
-                regs.shorts().write(|w| w.set_ep0datadone_ep0status(is_last));
+                regs.shorts().write(|w| w.set_ep0datadone_ep0status(false));
             }
             unsafe { write_dma_in_cs(cs, regs, i, chunk) };
 
@@ -150,7 +149,7 @@ impl InXfer {
             self.send_zlp = false;
             if i == 0 {
                 regs.events_ep0datadone().write_value(0);
-                regs.shorts().write(|w| w.set_ep0datadone_ep0status(true));
+                regs.shorts().write(|w| w.set_ep0datadone_ep0status(false));
             }
             unsafe { write_dma_in_cs(cs, regs, i, &[]) };
 
@@ -161,6 +160,11 @@ impl InXfer {
             false
         } else {
             self.done = true;
+            if i == 0 {
+                regs.events_ep0datadone().write_value(0);
+                regs.shorts().write(|w| w.set_ep0datadone_ep0status(false));
+                regs.tasks_ep0status().write_value(1);
+            }
             true
         }
     }
@@ -780,7 +784,6 @@ impl<'d, V: VbusDetect> driver::Bus for Bus<'d, V> {
         let max_packet_size = self.control_max_packet_size();
         let first_len = data.len().min(max_packet_size);
         let send_zlp = needs_zlp && !data.is_empty() && data.len().is_multiple_of(max_packet_size);
-        let is_last = first_len == data.len() && !send_zlp;
 
         let aborted = critical_section::with(|cs| {
             if regs.events_usbreset().read() != 0
@@ -790,7 +793,7 @@ impl<'d, V: VbusDetect> driver::Bus for Bus<'d, V> {
                 return true;
             }
             regs.events_ep0datadone().write_value(0);
-            regs.shorts().write(|w| w.set_ep0datadone_ep0status(is_last));
+            regs.shorts().write(|w| w.set_ep0datadone_ep0status(false));
             unsafe { write_dma_in_cs(cs, regs, 0, &data[..first_len]) };
             *EP0_XFER.borrow(cs).borrow_mut() = Some(Ep0Xfer::In(InXfer {
                 buf_ptr: data.as_ptr(),
@@ -849,8 +852,34 @@ impl<'d, V: VbusDetect> driver::Bus for Bus<'d, V> {
 
     async fn control_accept(&mut self) {
         let regs = self.regs;
+        regs.events_ep0datadone().write_value(0);
+        regs.shorts().write(|w| w.set_ep0datadone_ep0status(false));
         regs.tasks_ep0status().write_value(1);
     }
+    async fn wait_control_status(&mut self) -> Result<(), driver::ControlStatusError> {
+        let regs = self.regs;
+        poll_fn(|cx| {
+            EP0_WAKER.register(cx.waker());
+            if regs.events_usbreset().read() != 0
+                || regs.eventcause().read().suspend()
+                || regs.events_ep0setup().read() != 0
+            {
+                return Poll::Ready(Err(driver::ControlStatusError::Aborted));
+            }
+            if regs.events_ep0datadone().read() != 0 {
+                regs.events_ep0datadone().write_value(0);
+                return Poll::Ready(Ok(()));
+            }
+            regs.intenset().write(|w| {
+                w.set_usbreset(true);
+                w.set_ep0setup(true);
+                w.set_ep0datadone(true);
+            });
+            Poll::Pending
+        })
+        .await
+    }
+
 
     async fn control_reject(&mut self) {
         let regs = self.regs;

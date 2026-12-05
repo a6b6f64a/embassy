@@ -10,8 +10,8 @@ use super::*;
 use crate::control::{OutResponse, Recipient};
 use crate::descriptor::{SynchronizationType, UsageType};
 use crate::driver::{
-    Direction, Endpoint, EndpointAllocError, EndpointConfig, EndpointDisabledError, EndpointError, EndpointIn,
-    EndpointInfo, EndpointInterval, EndpointOut, Speed, Unsupported,
+    ControlStatusError, Direction, Endpoint, EndpointAllocError, EndpointConfig, EndpointDisabledError, EndpointError,
+    EndpointIn, EndpointInfo, EndpointInterval, EndpointOut, Speed, Unsupported,
 };
 use crate::types::InterfaceNumber;
 
@@ -102,6 +102,7 @@ struct TestBus {
     enabled: [bool; 32],
     /// Shared with the endpoint handles, so a class stall is visible on the bus.
     stalled: [Rc<Cell<bool>>; 32],
+    status_ack: bool,
     halt_calls: usize,
 }
 
@@ -115,6 +116,7 @@ impl Default for TestBus {
             endpoints: [None; 32],
             configs: [None; 32],
             enabled: [false; 32],
+            status_ack: false,
             stalled: core::array::from_fn(|_| Rc::new(Cell::new(false))),
             halt_calls: 0,
         }
@@ -197,6 +199,14 @@ impl Bus for TestBus {
     async fn control_accept(&mut self) {
         self.response = Some(Response::Accepted);
     }
+    async fn wait_control_status(&mut self) -> Result<(), ControlStatusError> {
+        if self.status_ack {
+            Ok(())
+        } else {
+            Err(ControlStatusError::Aborted)
+        }
+    }
+
 
     async fn control_reject(&mut self) {
         self.response = Some(Response::Rejected);
@@ -237,6 +247,18 @@ enum Response {
     Accepted,
     Status(u16),
     Rejected,
+}
+
+struct ControlCompletions(Rc<Cell<usize>>);
+
+impl Handler for ControlCompletions {
+    fn control_in_complete(&mut self, _req: Request) {
+        self.0.set(self.0.get() + 1);
+    }
+
+    fn control_out_complete(&mut self, _req: Request) {
+        self.0.set(self.0.get() + 1);
+    }
 }
 
 fn with_device_fullspeed(f: impl FnOnce(&mut UsbDevice<'_, TestDriver>)) {
@@ -313,6 +335,41 @@ fn request(
         length[1],
     ]));
     usb.bus.response.take().unwrap()
+}
+
+#[test]
+fn control_completion_waits_for_status_ack() {
+    let mut config_descriptor = [0; 256];
+    let mut bos_descriptor = [0; 64];
+    let mut control_buf = [0; 64];
+    let completions = Rc::new(Cell::new(0));
+    let mut handler = ControlCompletions(completions.clone());
+    let mut builder = Builder::new(
+        TestDriver::default(),
+        Config::new(0x1234, 0x5678),
+        &mut config_descriptor,
+        &mut bos_descriptor,
+        &mut [],
+        &mut control_buf,
+    );
+    builder.handler(&mut handler);
+    let mut usb = builder.build();
+
+    usb.bus.status_ack = false;
+    assert_eq!(request(&mut usb, 0x80, Request::GET_CONFIGURATION, 0, 0, 1), Response::Status(0));
+    assert_eq!(completions.get(), 0);
+
+    usb.bus.status_ack = true;
+    assert_eq!(request(&mut usb, 0x80, Request::GET_CONFIGURATION, 0, 0, 1), Response::Status(0));
+    assert_eq!(completions.get(), 1);
+
+    usb.bus.status_ack = false;
+    assert_eq!(request(&mut usb, 0x00, Request::SET_ADDRESS, 4, 0, 0), Response::Accepted);
+    assert_eq!(completions.get(), 1);
+
+    usb.bus.status_ack = true;
+    assert_eq!(request(&mut usb, 0x00, Request::SET_ADDRESS, 5, 0, 0), Response::Accepted);
+    assert_eq!(completions.get(), 2);
 }
 
 fn endpoint_request(usb: &mut UsbDevice<'_, TestDriver>, code: u8, index: u16) -> Response {
