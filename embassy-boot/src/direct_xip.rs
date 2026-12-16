@@ -51,7 +51,7 @@ impl core::fmt::Display for DirectXipError {
         match self {
             Self::Flash(error) => write!(f, "Flash error: {error}"),
             Self::BadState => f.write_str("Request conflicts with the recorded boot state"),
-            Self::NoValidImage => f.write_str("Neither image is valid"),
+            Self::NoValidImage => f.write_str("No eligible image passed validation"),
         }
     }
 }
@@ -288,12 +288,11 @@ macro_rules! direct_xip_state {
             /// Check both images' vectors, bounds, and any required signatures,
             /// then pass the results in [`Slot::index`] order.
             ///
-            /// A bad or expired trial falls back to the confirmed image. If that
-            /// image is also bad, the other valid image becomes confirmed.
-            /// Returns [`DirectXipError::NoValidImage`] when neither can boot.
+            /// A rejected update or expired trial falls back to the confirmed image.
+            /// If that image fails validation, return [`DirectXipError::NoValidImage`]
+            /// for recovery. Only a pending update can start a trial.
             pub $( $async )? fn prepare_boot(&mut self, valid: [bool; 2]) -> Result<Slot, DirectXipError> {
                 let (mut record, page) = self.load() $(.$await)? ?;
-                let stored = record;
                 let other = record.active.other();
 
                 if record.update == Update::Pending && valid[other.index()] {
@@ -301,17 +300,12 @@ macro_rules! direct_xip_state {
                     self.store(record, page) $(.$await)? ?;
                     return Ok(other);
                 }
-                record.update = Update::None;
-
-                if !valid[record.active.index()] {
-                    if !valid[other.index()] {
-                        return Err(DirectXipError::NoValidImage);
-                    }
-                    record.active = other;
-                }
-
-                if record != stored {
+                if record.update != Update::None {
+                    record.update = Update::None;
                     self.store(record, page) $(.$await)? ?;
+                }
+                if !valid[record.active.index()] {
+                    return Err(DirectXipError::NoValidImage);
                 }
                 Ok(record.active)
             }
@@ -491,7 +485,7 @@ mod tests {
     fn only_valid_slots_are_booted() {
         let cases = [
             (Device::default as fn() -> Device, [true, false], Ok(Slot::A)),
-            (Device::default, [false, true], Ok(Slot::B)),
+            (Device::default, [false, true], Err(DirectXipError::NoValidImage)),
             (Device::default, [false, false], Err(DirectXipError::NoValidImage)),
             (Device::with_b_on_trial, [true, false], Ok(Slot::A)),
             (Device::with_b_on_trial, [false, true], Ok(Slot::B)),
@@ -500,7 +494,11 @@ mod tests {
                 [false, false],
                 Err(DirectXipError::NoValidImage),
             ),
-            (Device::with_b_confirmed, [true, false], Ok(Slot::A)),
+            (
+                Device::with_b_confirmed,
+                [true, false],
+                Err(DirectXipError::NoValidImage),
+            ),
             (Device::with_b_confirmed, [false, true], Ok(Slot::B)),
             (
                 Device::with_b_confirmed,
@@ -522,11 +520,15 @@ mod tests {
     }
 
     #[test]
-    fn slot_replacing_an_invalid_confirmed_slot_is_confirmed() {
-        let mut device = Device::default();
-        assert_eq!(device.state().prepare_boot([false, true]), Ok(Slot::B));
+    fn expired_trial_cannot_replace_a_corrupt_confirmed_image() {
+        let mut device = Device::with_b_on_trial();
         assert_eq!(device.state().prepare_boot(BOTH_VALID), Ok(Slot::B));
-        assert_eq!(device.state().update_slot(), Ok(Slot::A));
+        assert_eq!(
+            device.state().prepare_boot([false, true]),
+            Err(DirectXipError::NoValidImage)
+        );
+        assert_eq!(device.state().update_slot(), Ok(Slot::B));
+        assert_eq!(device.state().prepare_boot(BOTH_VALID), Ok(Slot::A));
     }
 
     #[test]
